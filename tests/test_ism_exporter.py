@@ -19,6 +19,28 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent.parent / "ism-exporter.py"
 
 
+def text_format_errors(text):
+    """Violations of the Prometheus exposition format in the terms node_exporter's
+    textfile collector rejects a file with: HELP/TYPE repeated for a metric name,
+    or samples of a metric outside the block opened by its TYPE line. One bad line
+    and the collector drops the WHOLE file."""
+    errors, help_, type_, block = [], set(), set(), None
+    for n, line in enumerate(text.splitlines(), 1):
+        parts = line.split()
+        if not line.startswith("#"):
+            if parts and parts[0].split("{")[0] != block:
+                errors.append(f"line {n}: {parts[0]} outside the block of its TYPE line")
+            continue
+        if len(parts) < 3 or parts[1] not in ("HELP", "TYPE"):
+            continue
+        seen = help_ if parts[1] == "HELP" else type_
+        if parts[2] in seen:
+            errors.append(f"line {n}: second {parts[1]} line for metric name {parts[2]}")
+        seen.add(parts[2])
+        block = parts[2] if parts[1] == "TYPE" else None
+    return errors
+
+
 class IsmExporterTestCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -56,6 +78,9 @@ class IsmExporterTestCase(unittest.TestCase):
 
     def read_prom(self):
         text = Path(self.prom).read_text()
+        # A format error costs the whole file in the textfile collector, so every
+        # case asserts on it, not only the multi-sensor one.
+        self.assertEqual([], text_format_errors(text))
         values = {}
         for line in text.splitlines():
             parts = line.split()
@@ -127,6 +152,34 @@ class IsmExporterTestCase(unittest.TestCase):
         values = self.read_prom()
         self.assertAlmostEqual((31.6 - 32) * 5 / 9, values["meteo_temperature_celsius"])
         self.assertAlmostEqual(92, values["meteo_humidity_percent"])
+
+    def test_several_sensors_keep_prom_file_valid(self):
+        # Since 2026-11-27 (stack moved to taranai) four sensors sit in the window at
+        # once. HELP/TYPE used to be written per sensor, node_exporter rejected the
+        # whole file ("second HELP line for metric name rtl433_decodes_total") and
+        # meteo_* vanished from Prometheus.
+        now = int(time.time())
+        self.feed(
+            "ISM-261127-180000-433920.txt",
+            [
+                {"time": now, "model": "Hideki-Temperature", "id": 1, "temperature_C": -9.5},
+                {"time": now, "model": "inFactory-TH", "id": 131, "temperature_F": 27.5, "humidity": 91},
+                {"time": now, "model": "inFactory-TH", "id": 52, "temperature_F": 27.5, "humidity": 91},
+                {"time": now, "model": "inFactory-TH", "id": 7, "temperature_F": 27.5, "humidity": 91},
+                {"time": now, "model": "inFactory-TH", "id": 7, "temperature_F": 27.5, "humidity": 91},
+            ],
+        )
+        self.start_exporter()
+        time.sleep(1.0)
+        values = self.read_prom()
+        # id=7 has two decodes, the rest one each: it is the selected sensor.
+        self.assertAlmostEqual((27.5 - 32) * 5 / 9, values["meteo_temperature_celsius"])
+        text = Path(self.prom).read_text()
+        self.assertEqual(1, text.count("# HELP rtl433_decodes_total"))
+        self.assertEqual(1, text.count("# TYPE rtl433_decodes_total"))
+        self.assertEqual(1, text.count("# TYPE rtl433_sensor_last_decode_seconds"))
+        self.assertEqual(4, text.count("\nrtl433_decodes_total{"))
+        self.assertEqual(4, text.count("\nrtl433_sensor_last_decode_seconds{"))
 
 
 if __name__ == "__main__":

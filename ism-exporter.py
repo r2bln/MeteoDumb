@@ -197,14 +197,20 @@ def write_prom(selected, stats):
         lines.append("# TYPE meteo_last_reading_timestamp_seconds gauge")
         lines.append(f"meteo_last_reading_timestamp_seconds {int(t)}")
         log(f"selected {model} id={ident}: t={temp} h={hum} p={pres}")
-    for (model, ident), rows in sorted(stats.items()):
-        labels = f'model="{model}",id="{ident}"'
-        last = max(r[0] for r in rows)
+    # HELP/TYPE - по одной на метрику, а не на датчик: второй HELP для того же имени -
+    # ошибка формата, и node-exporter выбрасывает ВЕСЬ файл (2026-11-27: четыре датчика
+    # в окне на taranai -> meteo_* пропали из Prometheus; маяк работал - он читает файл
+    # сам). Сэмплы одной метрики идут подряд, сразу за её TYPE.
+    if stats:
+        sensors = sorted(stats.items())
         lines.append(f'# HELP rtl433_decodes_total Decodes from this sensor in the last {int(WINDOW_S)}s.')
         lines.append("# TYPE rtl433_decodes_total gauge")
-        lines.append(f"rtl433_decodes_total{{{labels}}} {len(rows)}")
+        for (model, ident), rows in sensors:
+            lines.append(f'rtl433_decodes_total{{model="{model}",id="{ident}"}} {len(rows)}')
         lines.append("# TYPE rtl433_sensor_last_decode_seconds gauge")
-        lines.append(f"rtl433_sensor_last_decode_seconds{{{labels}}} {int(last)}")
+        for (model, ident), rows in sensors:
+            last = max(r[0] for r in rows)
+            lines.append(f'rtl433_sensor_last_decode_seconds{{model="{model}",id="{ident}"}} {int(last)}')
 
     os.makedirs(os.path.dirname(PROM_FILE), exist_ok=True)
     tmp = PROM_FILE + ".tmp"
