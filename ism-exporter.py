@@ -16,6 +16,17 @@ ism-exporter: tail-читает сервисные логи декодера ISM
 за окно обнулился, следующий по стабильности занимает его место сам; свежесть
 meteo_last_reading_timestamp_seconds определяет сам aprs-beacon (STALE_AFTER_S).
 
+Свой датчик (Chatthen-RTH13): rtl_433 его протокол не знает, поэтому в стеке
+openwebrx rtl_433 запущен через обёртку с flex-декодером (см. rth13_decode).
+Датчик передаёт при изменении температуры на 0,5 °C, а когда она почти не меняется -
+раз в час (замер 2026-12-14: десять передач подряд, паузы между соседними ~62 мин);
+паузы от ~1 мин
+до часа, по числу декодов за окно он всегда проигрывал бы соседским. Поэтому
+свой датчик берётся по свежести: последнее показание не старше ISM_OWN_MAX_AGE_S
+(по умолчанию 2 ч), старше - соседи, как раньше. Вместе с показанием пишется
+meteo_reading_max_age_seconds - сколько aprs-beacon может считать его свежим
+(для соседских - те же 300 с, что были зашиты в маяке).
+
 Давления у ISM-датчиков почти никогда нет, влажность - примерно у половины:
 эти метрики пишутся только когда источник их действительно даёт, а aprs-beacon.py
 (METEO-6-патч) пропускает отсутствующие поля в APRS-пакете.
@@ -30,6 +41,7 @@ import json
 import os
 import sys
 import time
+from collections import namedtuple
 
 DECODE_DIR = os.environ.get("ISM_DECODE_DIR", "/var/lib/openwebrx/decodes")
 TEXTFILE_DIR = os.environ.get(
@@ -40,6 +52,17 @@ PROM_FILE = os.environ.get("ISM_PROM_FILE") or os.path.join(
 )
 WINDOW_S = float(os.environ.get("ISM_WINDOW_S", "1800"))
 INTERVAL_S = float(os.environ.get("ISM_INTERVAL_S", "5"))
+# «Свои» передатчики (см. docstring): приоритет по свежести, а не по числу декодов.
+OWN_MODELS = set(
+    filter(None, (m.strip() for m in os.environ.get("ISM_OWN_MODELS", "Chatthen-RTH13").split(",")))
+)
+OWN_MAX_AGE_S = float(os.environ.get("ISM_OWN_MAX_AGE_S", "7200"))
+# Остальным - столько же, сколько aprs-beacon считал свежим сам (STALE_AFTER_S):
+# пишем в .prom явно, чтобы свежесть любого источника проверялась одним выражением
+# time() - meteo_last_reading_timestamp_seconds > meteo_reading_max_age_seconds.
+NEIGHBOUR_MAX_AGE_S = float(os.environ.get("ISM_NEIGHBOUR_MAX_AGE_S", "300"))
+
+Selection = namedtuple("Selection", "key row max_age_s own")  # результат Sensors.select()
 
 
 def log(msg):
@@ -47,7 +70,9 @@ def log(msg):
 
 
 def parse_line(line):
-    """Одна строка лога -> dict или None (мусор/неполная запись в момент записи)."""
+    """Одна строка лога -> dict или None (мусор/неполная запись в момент записи).
+    Запись flex-декодера своего датчика превращается в обычную запись датчика
+    (temperature_C/humidity/id) - или в None, если кадр не прошёл проверку."""
     line = line.strip()
     if not line:
         return None
@@ -57,7 +82,7 @@ def parse_line(line):
         except (ValueError, SyntaxError):
             continue
         if isinstance(rec, dict) and "model" in rec:
-            return rec
+            return rth13_decode(rec) if rec["model"] == RTH13_RAW_MODEL else rec
     return None
 
 
@@ -85,6 +110,126 @@ def sensor_reading(rec):
     if pres is not None:
         pres *= 100.0  # hPa -> Pa
     return temp, hum, pres
+
+
+# --- Chatthen RTH13: выносной датчик Tuya-метеостанции WS06 ---------------------------------
+# rtl_433 (debian/25.12 в образе OpenWebRX+) его не знает, и конфигурационного параметра
+# для доп. декодеров у OpenWebRX+ нет: команду rtl_433 он задаёт жёстко. Поэтому в стеке
+# openwebrx rtl_433 запущен через обёртку, добавляющую flex-декодер FSK_PCM (s=412), и
+# её вывод - «чипы» кадра, по чипу на 412 мкс (F1 = 1, F2 = 0) - разбирается здесь.
+# Символ датчика: метка F1 412 мкс и пауза F2 412 мкс («0») или 848 мкс («1»), т.е. в чипах
+# «10» = 0, «100» = 1; читается однозначно, потому что символ всегда начинается с 1.
+# Протокол разобран 2026-12-05 по логам анализатора rtl_433 (сотни кадров за день) и
+# сверен 2026-12-14. Кадр - сразу 80 бит (преамбула, заголовок, нагрузка) и концевой
+# маркер; старт-символа перед преамбулой нет: растянутая до ~550 мкс первая метка - это
+# первый бит преамбулы. Первая версия ждала лишний символ (и flex-декодер в обёртке
+# строился по синтетике с ним) и на живом сигнале не декодировала ничего.
+RTH13_RAW_MODEL = "chatthen_rth13"  # имя flex-декодера (n=...) из обёртки
+RTH13_MODEL = "Chatthen-RTH13"
+RTH13_PREAMBLE = "010101010101" + "0" * 12
+RTH13_HEADER = "10101010" + "00010000"  # = 55 50 00 AA 10
+RTH13_CRC_POLY = 0x59
+RTH13_CRC_XOROUT = 0x23
+# 0x20 - первые передачи после перезапуска (счётчик 1-3). 0x01 - замечен 2026-12-14 во всех
+# кадрах при +7,6…+8,4 °C (датчик перенесли в отапливаемый дом), смысл неизвестен. Это не
+# знак: в доме с отоплением показания не могли быть отрицательными, байт читается как есть.
+RTH13_KNOWN_FLAGS = frozenset((0x00, 0x20, 0x01))
+_rth13_unknown_flags = set()  # предупреждать о незнакомых флагах один раз, а не на кадр
+
+
+def rth13_crc8(data):
+    crc = 0
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = ((crc << 1) ^ RTH13_CRC_POLY) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc ^ RTH13_CRC_XOROUT
+
+
+def rth13_symbols(chips):
+    """Строка чипов -> строка бит символов (без концевого маркера) или None.
+    Кадр: 80 бит и концевой маркер - метка 0,8-1,9 мс, т.е. 2-5 чипов «1» подряд.
+    Старт-символа нет. В данных два «1» подряд не встречаются (за каждой меткой идёт
+    пауза), так что первый же такой стык - маркер."""
+    bits, i, n = [], 0, len(chips)
+    while i < n:
+        if chips[i] != "1":
+            return None
+        run = 1
+        while i + run < n and chips[i + run] == "1":
+            run += 1
+        if run >= 2:  # концевой маркер
+            return "".join(bits)
+        zeros = 0
+        j = i + 1
+        while j < n and chips[j] == "0":
+            zeros += 1
+            j += 1
+        # «10» = 0, «100» = 1; длиннее - не символ
+        if zeros in (1, 2) and j < n:
+            bits.append("1" if zeros == 2 else "0")
+            i = j
+        else:
+            return None
+    return None  # оборван до маркера
+
+
+def rth13_decode(rec):
+    """Запись flex-декодера -> запись датчика в стиле штатных rtl_433 (temperature_C,
+    humidity, id, mic) или None: чужой кадр, недокодированный, битый CRC."""
+    # rtl_433 печатает строку целыми ниблами (decoder_util.c: 2*(len+3)/8 знаков): когда
+    # ниблов нечётное число, hex нечётной длины - такой кадр bytes.fromhex иначе отбрасывает
+    # (в захватах 2026-12-05 и 2026-12-14 таких 27 кадров из 96). Последний нибл дополняем
+    # нулями справа.
+    hex_str = rec.get("data") or ""
+    if len(hex_str) % 2:
+        hex_str += "0"
+    try:
+        data = bytes.fromhex(hex_str)
+    except ValueError:
+        return None
+    length = rec.get("len")
+    if not isinstance(length, int) or not 0 < length <= 8 * len(data):
+        return None
+    # rtl_433 дополняет последний байт нулями - лишние чипы отрезаем по len
+    chips = bin(int.from_bytes(data, "big"))[2:].zfill(8 * len(data))[:length]
+    bits = rth13_symbols(chips)
+    if bits is None or len(bits) != 80:  # преамбула, заголовок, 5 байт - и маркер
+        return None
+    frame = bits
+    if not frame.startswith(RTH13_PREAMBLE + RTH13_HEADER):
+        return None
+    # Полезная нагрузка уходит младшим битом вперёд - каждый байт отражается:
+    # T×0,1 °C, флаги (0x20 - первые передачи после перезапуска), RH %, счётчик
+    # передач (обнуляется при перезапуске), CRC-8 по четырём предыдущим.
+    payload = bytes(int(frame[40 + i:48 + i][::-1], 2) for i in range(0, 40, 8))
+    temp_raw, flags, hum, counter, crc = payload
+    if rth13_crc8(payload[:4]) != crc:
+        return None
+    # Шкала температуры проверена только для 0..25,5 °C (захват 2026-12-05: датчик остыл
+    # с +19,8 до +3,3 °C; 2026-12-14 в доме +7,6…+8,4 °C - байт всюду беззнаковый, в допкоде
+    # +19,8 не влезает). Отрицательные значения (датчик заявлен до -20 °C) и всё выше
+    # 25,5 °C должны кодироваться где-то ещё - такого кадра не поймано: датчик стоит в доме.
+    # Неизвестные флаги - в отказ, а не в догадку: показание просто не появится, маяк
+    # останется на соседском датчике.
+    if flags not in RTH13_KNOWN_FLAGS:
+        if flags not in _rth13_unknown_flags:
+            _rth13_unknown_flags.add(flags)
+            log(f"RTH13 frame with unknown flags 0x{flags:02X} (temperature byte 0x{temp_raw:02X}) not decoded")
+        return None
+    temp = temp_raw / 10.0
+    out = {k: v for k, v in rec.items() if k in ("time", "timestamp")}
+    out.update(
+        model=RTH13_MODEL,
+        # Какие байты заголовка - ID датчика, неизвестно (экземпляр один): берём целиком.
+        id=f"{int(frame[:40], 2):010X}",
+        temperature_C=temp,
+        humidity=hum,
+        counter=counter,
+        flags=flags,
+        mic="CRC",
+    )
+    return out
 
 
 class Tailer:
@@ -140,29 +285,52 @@ class Sensors:
     def __init__(self, window_s):
         self.window_s = window_s
         self.readings = {}  # key -> list[(t, temp, hum, pres)]
+        self.own = {}  # то же для своих датчиков, горизонт подлиннее (OWN_MAX_AGE_S)
 
     def add(self, rec):
         t = float(rec.get("time") or rec.get("timestamp", 0) / 1000.0 or time.time())
         key = sensor_key(rec)
-        if key not in self.readings:
-            self.readings[key] = []
-        self.readings[key].append((t,) + sensor_reading(rec))
+        row = (t,) + sensor_reading(rec)
+        self.readings.setdefault(key, []).append(row)
+        if key[0] in OWN_MODELS:
+            self.own.setdefault(key, []).append(row)
         self.decay()
 
     def decay(self):
-        horizon = time.time() - self.window_s
-        for key in list(self.readings):
-            kept = [r for r in self.readings[key] if r[0] >= horizon]
-            if kept:
-                self.readings[key] = kept
-            else:
-                del self.readings[key]
+        now = time.time()
+        for store, horizon in ((self.readings, now - self.window_s), (self.own, now - OWN_MAX_AGE_S)):
+            for key in list(store):
+                kept = [r for r in store[key] if r[0] >= horizon]
+                if kept:
+                    store[key] = kept
+                else:
+                    del store[key]
+
+    @staticmethod
+    def _latest(store, horizon):
+        """(key, последнее показание) самого свежего из датчиков не старше horizon,
+        только с температурой (погодный маяк без неё бессмыслен)."""
+        best_key, best_row = None, None
+        for key, rows in store.items():
+            if rows[-1][0] < horizon:
+                continue
+            # Latest row: max t, ties broken by arrival order (rtl_433 logs
+            # whole seconds, so two decodes within one second are common).
+            last_row = max(enumerate(rows), key=lambda ir: (ir[1][0], ir[0]))[1]
+            if last_row[1] is None:
+                continue
+            if best_row is None or last_row[0] > best_row[0]:
+                best_key, best_row = key, last_row
+        return best_key, best_row
 
     def select(self):
-        """Опорный датчик: (key, последнее показание) или None.
-        Рейтинг - число декодов в окне (стабильность приёма), при равенстве -
-        свежее последнее сообщение. Кандидаты - только датчики с температурой
-        в последнем показании (погодный маяк без неё бессмыслен)."""
+        """Опорный датчик: Selection или None.
+        Свой - по свежести (см. docstring), остальные ранжируются по числу декодов
+        в окне (стабильность приёма), при равенстве - свежее последнее сообщение.
+        Кандидаты - только датчики с температурой в последнем показании."""
+        own_key, own_row = self._latest(self.own, time.time() - OWN_MAX_AGE_S)
+        if own_key is not None:
+            return Selection(own_key, own_row, OWN_MAX_AGE_S, True)
         best_key, best_score, best_row = None, (-1, 0), None
         for key, rows in self.readings.items():
             # Latest row: max t, ties broken by arrival order (rtl_433 logs
@@ -175,13 +343,13 @@ class Sensors:
                 best_key, best_score, best_row = key, score, last_row
         if best_key is None:
             return None
-        return best_key, best_row
+        return Selection(best_key, best_row, NEIGHBOUR_MAX_AGE_S, False)
 
 
 def write_prom(selected, stats):
     lines = []
     if selected:
-        (model, ident), (t, temp, hum, pres) = selected
+        (model, ident), (t, temp, hum, pres), max_age, own = selected
         lines.append("# HELP meteo_temperature_celsius Temperature reported by an ISM sensor (rtl_433).")
         lines.append("# TYPE meteo_temperature_celsius gauge")
         lines.append(f"meteo_temperature_celsius {temp}")
@@ -196,6 +364,14 @@ def write_prom(selected, stats):
         lines.append("# HELP meteo_last_reading_timestamp_seconds Unix time of the last decoded transmission.")
         lines.append("# TYPE meteo_last_reading_timestamp_seconds gauge")
         lines.append(f"meteo_last_reading_timestamp_seconds {int(t)}")
+        # Сколько aprs-beacon может считать это показание свежим: свой датчик шлёт
+        # раз в час или при изменении на 0,5 °C, соседские - примерно раз в минуту.
+        lines.append("# HELP meteo_reading_max_age_seconds Age up to which aprs-beacon trusts the current reading (own sensors transmit hourly or on a 0.5C change).")
+        lines.append("# TYPE meteo_reading_max_age_seconds gauge")
+        lines.append(f"meteo_reading_max_age_seconds {int(max_age)}")
+        lines.append("# HELP meteo_sensor_own 1 if the selected sensor is our own transmitter, 0 for a neighbour's.")
+        lines.append("# TYPE meteo_sensor_own gauge")
+        lines.append(f"meteo_sensor_own {1 if own else 0}")
         log(f"selected {model} id={ident}: t={temp} h={hum} p={pres}")
     # HELP/TYPE - по одной на метрику, а не на датчик: второй HELP для того же имени -
     # ошибка формата, и node-exporter выбрасывает ВЕСЬ файл (2026-11-27: четыре датчика
