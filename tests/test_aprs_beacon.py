@@ -57,14 +57,20 @@ class FakeAprsIs(threading.Thread):
         self.sock.close()
 
 
-def write_prom(path, temp_c, hum_pct, pres_hpa, ts):
+def write_prom(path, temp_c, hum_pct, pres_hpa, ts, extra=""):
     Path(path).write_text(
         "meteo_temperature_celsius %r\n"
         "meteo_humidity_percent %r\n"
         "meteo_pressure_pascals %r\n"
         "meteo_last_reading_timestamp_seconds %r\n"
         % (temp_c, hum_pct, pres_hpa * 100.0, ts)
+        + extra
     )
+
+
+# What ism-exporter adds for our own RTH13: it transmits hourly (or on a
+# 0.5C change), so the beacon is told to trust its reading for 2h.
+OWN_SENSOR = "meteo_reading_max_age_seconds 7200\nmeteo_sensor_own 1\n"
 
 
 class BeaconTestCase(unittest.TestCase):
@@ -224,6 +230,41 @@ class BeaconTestCase(unittest.TestCase):
         weather = self.is_weather(lines)[0]
         self.assertIn("rtl433 Nexus-TH id=123", weather)
         self.assertNotIn("sensor-in-sun", weather)
+
+    def test_own_sensor_reading_trusted_beyond_stale_after(self):
+        # 30 min without a transmission is normal for RTH13 (0.5C steps); the
+        # old fixed 300s limit dropped such a reading to "position only".
+        write_prom(self.prom, 4.2, 62.0, 990.2, time.time() - 1800, extra=OWN_SENSOR)
+        proc, lines = self.run_beacon(
+            {"APRS_SENSOR_NOTE": "rtl433 ISM temp (neighbor)", "APRS_SENSOR_NOTE_OWN": "RTH13 own sensor"}
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        weather = self.is_weather(lines)
+        self.assertEqual(1, len(weather), lines)
+        self.assertIn("t040", weather[0])  # 4.2C = 39.6F
+        self.assertIn("h62", weather[0])
+        # The comment names the source, and it is not the neighbour wording.
+        self.assertIn("RTH13 own sensor", weather[0])
+        self.assertNotIn("neighbor", weather[0])
+
+    def test_explicit_neighbour_limit_still_applies(self):
+        # ism-exporter writes the neighbour limit explicitly (300s): an hour-old
+        # neighbour reading is stale exactly as before.
+        write_prom(self.prom, 5.5, 70.0, 990.2, time.time() - 3600, extra="meteo_reading_max_age_seconds 300\n")
+        proc, lines = self.run_beacon()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([], self.is_weather(lines), lines)
+        self.assertEqual(1, len(self.is_position_only(lines)), lines)
+        self.assertIn("old", proc.stderr)
+
+    def test_reading_max_age_is_capped(self):
+        # A corrupt .prom must not pass a day-old reading off as fresh.
+        write_prom(self.prom, 5.5, 70.0, 990.2, time.time() - 90000, extra="meteo_reading_max_age_seconds 1e9\n")
+        proc, lines = self.run_beacon()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([], self.is_weather(lines), lines)
+        self.assertEqual(1, len(self.is_position_only(lines)), lines)
+        self.assertIn("max 86400s", proc.stderr)
 
 
 if __name__ == "__main__":

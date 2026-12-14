@@ -51,6 +51,9 @@ TELEMETRY = os.environ.get("APRS_TELEMETRY", "1") != "0"
 # BME280 wording; the ISM pipeline (METEO-6) overrides it with the rtl_433
 # model/id via APRS_SENSOR_NOTE.
 SENSOR_NOTE = os.environ.get("APRS_SENSOR_NOTE", "sensor-in-sun(temp+)")
+# Same for our own transmitter (METEO-6, meteo_sensor_own in meteo.prom): the
+# ISM pipeline's neighbour note would mislabel a sensor standing in our yard.
+SENSOR_NOTE_OWN = os.environ.get("APRS_SENSOR_NOTE_OWN", "own sensor")
 CONNECT_TIMEOUT = 10
 # Weather fields go out only when the reading is fresh AND plausible. A dying
 # BME280 keeps ACKing on I2C while its registers read back all-ones, which the
@@ -58,7 +61,12 @@ CONNECT_TIMEOUT = 10
 # garbage that the age check alone happily passed (2026-11-13). Bounds are
 # wider than any real weather (BME280 itself is -40..+85C, 300..1100hPa, and
 # this sensor bakes in the sun), but narrow enough to catch bus garbage.
+# Since METEO-6/RTH13 the .prom may override the age limit per reading
+# (meteo_reading_max_age_seconds): our own sensor transmits hourly, or on a
+# 0.5C change, so it stays quiet for about an hour; neighbours keep the 300s.
+# MAX_AGE_CAP_S bounds what a corrupted file can pass off as fresh.
 STALE_AFTER_S = 300
+MAX_AGE_CAP_S = 86400
 SENSOR_LIMITS = (
     ("meteo_temperature_celsius", -55.0, 70.0),
     ("meteo_humidity_percent", 0.0, 100.0),
@@ -376,7 +384,7 @@ def send(server, callsign, passcode, packets):
     host, port = server.split(":")
     with socket.create_connection((host, int(port)), timeout=CONNECT_TIMEOUT) as sock:
         f = sock.makefile("rw", encoding="ascii", newline="\r\n")
-        f.write(f"user {callsign} pass {passcode} vers MeteoDumb-aprs-beacon 1.3\r\n")
+        f.write(f"user {callsign} pass {passcode} vers MeteoDumb-aprs-beacon 1.4\r\n")
         f.flush()
         f.readline()  # server login banner/ack
         for packet in packets:
@@ -389,7 +397,7 @@ def send_http(server, callsign, passcode, packets):
     the first line after the login and silently drops the rest, so packets go
     out as separate requests. The server answers 200 only for a verified login;
     anything else raises."""
-    login = f"user {callsign} pass {passcode} vers MeteoDumb-aprs-beacon 1.3\r\n"
+    login = f"user {callsign} pass {passcode} vers MeteoDumb-aprs-beacon 1.4\r\n"
     for packet in packets:
         req = urllib.request.Request(
             f"http://{server}/",
@@ -433,16 +441,24 @@ def main():
         except (OSError, ValueError) as e:
             log(f"could not read sensor data from {PROM_FILE}: {e} - position only")
         else:
+            # Reading-specific age limit from ism-exporter, capped so a corrupt
+            # value in the .prom can't keep a long-dead reading alive forever.
+            max_age = min(reading.get("meteo_reading_max_age_seconds", STALE_AFTER_S), MAX_AGE_CAP_S)
             age = time.time() - reading["meteo_last_reading_timestamp_seconds"]
-            if age > STALE_AFTER_S:
-                log(f"latest sensor reading is {age:.0f}s old - position only")
+            if age > max_age:
+                log(f"latest sensor reading is {age:.0f}s old (max {max_age:.0f}s) - position only")
             else:
                 bad = implausible(reading)
                 if bad:
                     log(f"implausible sensor reading ({'; '.join(bad)}) - position only")
                 else:
                     weather_ok = True
-                    comment_parts = [COMMENT, SENSOR_NOTE, build_sys_status(stats)]
+                    own = reading.get("meteo_sensor_own", 0) >= 0.5
+                    comment_parts = [
+                        COMMENT,
+                        SENSOR_NOTE_OWN if own else SENSOR_NOTE,
+                        build_sys_status(stats),
+                    ]
                     comment = " ".join(p for p in comment_parts if p)
                     packets.append(
                         build_packet(CALLSIGN, float(LAT), float(LON), reading, comment)
