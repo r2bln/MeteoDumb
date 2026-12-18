@@ -42,7 +42,7 @@ def neighbour(age_s=5):
     return {"time": int(time.time()) - age_s, "model": "inFactory-TH", "id": 7, "temperature_F": 24.6, "humidity": 91}
 
 
-# Every distinct RTH13 frame of two captures as (wire payload, temperature x10,
+# Every distinct RTH13 frame of three captures as (wire payload, temperature x10,
 # flags, RH%, counter, len, data): the five bytes the sensor sent, what it
 # showed (read from the analyzer dump of the same package) and the row rtl_433
 # printed for that package. The rows are real output of the wrapper's flex
@@ -53,9 +53,14 @@ def neighbour(age_s=5):
 #    was warmed by hand twice and power-cycled twice in between (counter
 #    restarts; flags 0x20 on the first frames after a reset).
 #  - 2026-12-14, 9 frames 12:45-21:02 msk, rtl_433 25.12 (2025-12-12) on the
-#    laptop. The sensor now sits in the heated house: +7.6..+8.4C, flags 0x01
-#    on every frame, one transmission every 62 minutes, counter 73..81.
-# End markers 0.8..1.9 ms; 27 rows have an odd number of hex digits.
+#    laptop, in the heated house: +33.2..+34.0C, one transmission every 62
+#    minutes, counter 73..81.
+#  - 2026-12-18, 9 frames 13:41-21:58 msk, same rtl_433 on the laptop, in the
+#    house: +25.0..+25.7C, counter 200..208. The series crosses 25.5C: byte
+#    255 with flags 0x00, then byte 0 and byte 1 with flags 0x01 - flags bit 0
+#    is the ninth bit of the temperature, so the 2026-12-14 frames carry
+#    256 + 76..84. The first reading of 14.12 took the byte alone (7.6C).
+# End markers 0.8..1.9 ms; 30 rows have an odd number of hex digits.
 RTH13_CAPTURE = [
     ("63000418BC", 198, 0x00, 32, 24, 194, "a5294a52aaaaaa5294aa955495495555554aaa4aa52495e00"),
     ("8300049887", 193, 0x00, 32, 25, 192, "a5294a52aaaaaa5294aa9552aa92aaaaaa952a4aa5549380"),
@@ -144,15 +149,24 @@ RTH13_CAPTURE = [
     ("54007CA4A4", 42, 0x00, 62, 37, 197, "a5294a52aaaaaa5294aa9554a52aaaaa924952952a52a57c00"),
     ("A4007C64FC", 37, 0x00, 62, 38, 199, "a5294a52aaaaaa5294aa9552952aaaaa924954952a4924af00"),
     ("84007CE43A", 33, 0x00, 62, 39, 197, "a5294a52aaaaaa5294aa9552aa5555552492a4952aa494bc00"),
-    ("32800492F7", 76, 0x01, 32, 73, 197, "a5294a52aaaaaa5294aa9555254a5555554a952a5249493c00"),
-    ("B280045265", 77, 0x01, 32, 74, 194, "a5294a52aaaaaa5294aa955292a52aaaaaa552952a4a94e00"),
-    ("F28004D247", 79, 0x01, 32, 75, 197, "a5294a52aaaaaa5294aa9552495295555552a4a54a95493c00"),
-    ("0A800432B4", 80, 0x01, 32, 76, 192, "a5294a52aaaaaa5294aa95555294aaaaaa955254a5252b80"),
-    ("F28004B2B6", 79, 0x01, 32, 77, 197, "a5294a52aaaaaa5294aa9552495295555552a5254a52525c00"),
-    ("0A800472F9", 80, 0x01, 32, 78, 197, "a5294a52aaaaaa5294aa95555294aaaaaa95492a52492a7c00"),
-    ("4A8004F2DB", 82, 0x01, 32, 79, 197, "a5294a52aaaaaa5294aa9554a94a5555554a924a9494949c00"),
-    ("4A80F80A3A", 82, 0x01, 31, 80, 197, "a5294a52aaaaaa5294aa9554a94a55552492aaa94aa494bc00"),
-    ("2A80F88A44", 84, 0x01, 31, 81, 197, "a5294a52aaaaaa5294aa9555294a55552492a954a54aa57c00"),
+    ("32800492F7", 332, 0x01, 32, 73, 197, "a5294a52aaaaaa5294aa9555254a5555554a952a5249493c00"),
+    ("B280045265", 333, 0x01, 32, 74, 194, "a5294a52aaaaaa5294aa955292a52aaaaaa552952a4a94e00"),
+    ("F28004D247", 335, 0x01, 32, 75, 197, "a5294a52aaaaaa5294aa9552495295555552a4a54a95493c00"),
+    ("0A800432B4", 336, 0x01, 32, 76, 192, "a5294a52aaaaaa5294aa95555294aaaaaa955254a5252b80"),
+    ("F28004B2B6", 335, 0x01, 32, 77, 197, "a5294a52aaaaaa5294aa9552495295555552a5254a52525c00"),
+    ("0A800472F9", 336, 0x01, 32, 78, 197, "a5294a52aaaaaa5294aa95555294aaaaaa95492a52492a7c00"),
+    ("4A8004F2DB", 338, 0x01, 32, 79, 197, "a5294a52aaaaaa5294aa9554a94a5555554a924a9494949c00"),
+    ("4A80F80A3A", 338, 0x01, 31, 80, 197, "a5294a52aaaaaa5294aa9554a94a55552492aaa94aa494bc00"),
+    ("2A80F88A44", 340, 0x01, 31, 81, 197, "a5294a52aaaaaa5294aa9555294a55552492a954a54aa57c00"),
+    ("5F00441354", 250, 0x00, 34, 200, 197, "a5294a52aaaaaa5294aa9554a492555552a9554a9294a57c00"),
+    ("3F0044932A", 252, 0x00, 34, 201, 197, "a5294a52aaaaaa5294aa95552492555552a952a5495294bc00"),
+    ("3F004453FD", 252, 0x00, 34, 202, 202, "a5294a52aaaaaa5294aa95552492555552a954a549249253e00"),
+    ("BF0044D322", 253, 0x00, 34, 203, 197, "a5294a52aaaaaa5294aa955292492aaaa954a9295254aa5c00"),
+    ("BF00443349", 253, 0x00, 34, 204, 197, "a5294a52aaaaaa5294aa955292492aaaa954aa92a4a54a9c00"),
+    ("7F0044B32E", 254, 0x00, 34, 205, 199, "a5294a52aaaaaa5294aa955492492aaaa954a9495254a49700"),
+    ("FF004473BC", 255, 0x00, 34, 206, 202, "a5294a52aaaaaa5294aa95524924955554aa5524a9252495e00"),
+    ("008044F349", 256, 0x01, 34, 207, 194, "a5294a52aaaaaa5294aa95555552aaaa552a492a4a54a9e00"),
+    ("8080840BA0", 257, 0x01, 33, 208, 192, "a5294a52aaaaaa5294aa9552aaa95554aa955529252aaf80"),
 ]
 
 
@@ -421,8 +435,8 @@ class IsmExporterTestCase(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("ism_exporter", SCRIPT)
         exporter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(exporter)
-        self.assertEqual(96, len(RTH13_CAPTURE))
-        self.assertEqual(27, sum(1 for row in RTH13_CAPTURE if len(row[6]) % 2))  # odd-length rows are in here
+        self.assertEqual(105, len(RTH13_CAPTURE))
+        self.assertEqual(30, sum(1 for row in RTH13_CAPTURE if len(row[6]) % 2))  # odd-length rows are in here
         self.assertEqual({0x00, 0x01, 0x20}, {row[2] for row in RTH13_CAPTURE})
         for payload_hex, temp10, flags, hum, counter, nbits, data in RTH13_CAPTURE:
             with self.subTest(payload=payload_hex):
@@ -462,7 +476,7 @@ class IsmExporterTestCase(unittest.TestCase):
         exporter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(exporter)
         odd = [row for row in RTH13_CAPTURE if len(row[6]) % 2]
-        self.assertEqual(27, len(odd))
+        self.assertEqual(30, len(odd))
         for payload_hex, temp10, flags, hum, counter, nbits, data in odd:
             with self.subTest(payload=payload_hex):
                 self.assertEqual(1, nbits % 8 in (1, 2, 3, 4))
@@ -472,10 +486,9 @@ class IsmExporterTestCase(unittest.TestCase):
                 self.assertEqual((hum, counter), (rec["humidity"], rec["counter"]))
 
     def test_unknown_flags_are_not_guessed_at(self):
-        # Below 0C (or above 25.5C) the sensor must encode the temperature
-        # somehow else - no such frame has been captured yet (the sensor is
-        # indoors now). A frame with flags never seen before is dropped, not
-        # decoded into a guess.
+        # Below 0C the sensor must encode the temperature somehow else - no such
+        # frame has been captured yet. A frame with flags never seen before is
+        # dropped, not decoded into a guess.
         spec = importlib.util.spec_from_file_location("ism_exporter", SCRIPT)
         exporter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(exporter)
@@ -486,13 +499,15 @@ class IsmExporterTestCase(unittest.TestCase):
 
         # Control: the same frame with the flags seen in the captures decodes.
         self.assertAlmostEqual(4.2, frame(0x2A, 0x00)["temperature_C"])
-        # Flags 0x01 are not a minus sign: the sensor reported 76..84 with
-        # them while sitting in a heated house - the byte is read as it is.
-        self.assertAlmostEqual(7.6, frame(0x4C, 0x01)["temperature_C"])
-        for flags in (0xFF, 0x80, 0x04):  # sign extension, sign bit, 11-bit value
+        # Flags bit 0 is the ninth bit of the temperature, not a flag and not a
+        # minus sign: on 2026-12-18 the hourly series ran 25.5C (byte 255,
+        # flags 0x00) -> 25.6C (byte 0, flags 0x01) -> 25.7C (byte 1, flags
+        # 0x01) with the counter going on 206 -> 207 -> 208. The 2026-12-14
+        # frames (byte 76..84, flags 0x01) are +33.2..+34.0C; read by the byte
+        # alone they gave 7.6..8.4C - plausible for a heated house, and wrong.
+        self.assertAlmostEqual(25.6, frame(0x00, 0x01)["temperature_C"])
+        self.assertAlmostEqual(33.2, frame(0x4C, 0x01)["temperature_C"])
+        self.assertAlmostEqual(34.1, frame(0x55, 0x01 | 0x20)["temperature_C"])  # the bit survives a restart
+        for flags in (0xFF, 0x80, 0x04, 0x02):  # 11-bit value, sign bit, sign extension, bit 1
             with self.subTest(flags=flags):
                 self.assertIsNone(frame(0xD8, flags))
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
