@@ -183,19 +183,28 @@ def rth13_symbols(chips):
 
 def rth13_decode(rec):
     """Запись flex-декодера -> запись датчика в стиле штатных rtl_433 (temperature_C,
-    humidity, id, mic) или None: чужой кадр, недокодированный, битый CRC."""
+    humidity, id, mic) или None: чужой кадр, недекодированный, битый CRC."""
+    # rtl_433 отдаёт вывод flex-декодера списком rows ([{"len": 197, "data": "a5…"}] и
+    # codes), и OpenWebRX+ IsmParser пишет словарь в файл как есть. Первая версия ждала
+    # len/data в корне: фикстура в тестах была собрана руками «в том виде, в каком пишет
+    # IsmParser», и 36 живых кадров 2026-12-20 не декодировались ни в что. Кадр этого
+    # датчика - всегда одна строка.
+    row = rec
+    rows = rec.get("rows")
+    if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+        row = rows[0]
     # rtl_433 печатает строку целыми ниблами (decoder_util.c: 2*(len+3)/8 знаков): когда
     # ниблов нечётное число, hex нечётной длины - такой кадр bytes.fromhex иначе отбрасывает
     # (в захватах 2026-12-05, 14 и 18 таких 30 кадров из 105). Последний нибл дополняем
     # нулями справа.
-    hex_str = rec.get("data") or ""
+    hex_str = row.get("data") or ""
     if len(hex_str) % 2:
         hex_str += "0"
     try:
         data = bytes.fromhex(hex_str)
     except ValueError:
         return None
-    length = rec.get("len")
+    length = row.get("len")
     if not isinstance(length, int) or not 0 < length <= 8 * len(data):
         return None
     # rtl_433 дополняет последний байт нулями - лишние чипы отрезаем по len

@@ -21,9 +21,19 @@ SCRIPT = Path(__file__).resolve().parent.parent / "ism-exporter.py"
 
 # One RTH13 row exactly as rtl_433 printed it for the real capture of 2026-12-05
 # (see RTH13_CAPTURE), in the form OpenWebRX+ IsmParser writes to ISM-*.txt:
-# "time" converted to ms "timestamp", mode/freq added. +4.2C, 62%RH, counter 37.
+# rtl_433 nests its flex output in "rows", IsmParser adds mode/freq and writes the
+# dict as it got it, with "time" converted to ms "timestamp". +4.2C, 62%RH, counter 37.
 RTH13_DATA = "a5294a52aaaaaa5294aa9554a52aaaaa924952952a52a57c00"
 RTH13_LEN = 197
+# The first live row of the own sensor, verbatim from ISM-261220-151228-433920.txt on
+# taranai (2026-12-20 18:18:00 msk; the wrapper was deployed at 18:11). Decodes to
+# +22.0C, 34%RH, counter 10.
+RTH13_LIVE_ROW = (
+    "{'model': 'chatthen_rth13', 'count': 1, 'num_rows': 1, 'rows': [{'len': 197, "
+    "'data': 'a5294a52aaaaaa5294aa955524a4aaaaa552a94aa92924bc00'}], "
+    "'codes': ['{197}a5294a52aaaaaa5294aa955524a4aaaaa552a94aa92924bc00'], "
+    "'mode': 'ISM', 'timestamp': 1797779880000, 'freq': 433920000}"
+)
 
 
 def rth13_record(age_s=0, data=RTH13_DATA, length=RTH13_LEN):
@@ -32,8 +42,8 @@ def rth13_record(age_s=0, data=RTH13_DATA, length=RTH13_LEN):
         "model": "chatthen_rth13",
         "count": 1,
         "num_rows": 1,
-        "len": length,
-        "data": data,
+        "rows": [{"len": length, "data": data}],
+        "codes": ["{%d}%s" % (length, data)],
         "mode": "ISM",
         "freq": 433920000,
     }
@@ -515,6 +525,20 @@ class IsmExporterTestCase(unittest.TestCase):
                 self.assertIsNotNone(rec)
                 self.assertAlmostEqual(temp10 / 10, rec["temperature_C"])
                 self.assertEqual((hum, counter), (rec["humidity"], rec["counter"]))
+
+    def test_live_row_from_the_openwebrx_log_decodes(self):
+        # 2026-12-20: the first 36 live frames after the deploy decoded to nothing. The
+        # fixture was built by hand "as IsmParser writes" with len/data at the top
+        # level, while rtl_433 nests them in "rows". This row is copied verbatim from
+        # the dacha log, not built.
+        spec = importlib.util.spec_from_file_location("ism_exporter", SCRIPT)
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+        rec = exporter.parse_line(RTH13_LIVE_ROW)
+        self.assertEqual("Chatthen-RTH13", rec["model"])
+        self.assertAlmostEqual(22.0, rec["temperature_C"])
+        self.assertEqual((34, 10), (rec["humidity"], rec["counter"]))
+        self.assertEqual(1797779880000, rec["timestamp"])
 
     def test_unknown_flags_are_not_guessed_at(self):
         # Below 0C the sensor must encode the temperature somehow else - no such
