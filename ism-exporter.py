@@ -61,6 +61,13 @@ OWN_MAX_AGE_S = float(os.environ.get("ISM_OWN_MAX_AGE_S", "7200"))
 # пишем в .prom явно, чтобы свежесть любого источника проверялась одним выражением
 # time() - meteo_last_reading_timestamp_seconds > meteo_reading_max_age_seconds.
 NEIGHBOUR_MAX_AGE_S = float(os.environ.get("ISM_NEIGHBOUR_MAX_AGE_S", "300"))
+# Файл при первом взгляде (старт процесса, новый файл, усечение) читается с последних
+# TAIL_BYTES, а не с нуля. OpenWebRX+ старые ISM-*.txt не убирает, и на taranai к
+# 2026-12-20 накопилось 93 МБ: рестарт под mem_limit 64m убивал экспортер OOM-ом каждые
+# 2 с (прошлый процесс выжил лишь потому, что стартовал 28.11 при 4,6 МБ). 1 МиБ - больше
+# пяти часов декодов при нынешнем темпе (~8 МБ за двое суток) при окне 30 минут.
+TAIL_BYTES = int(os.environ.get("ISM_TAIL_BYTES", str(1 << 20)))
+MAX_READ_BYTES = 4 << 20  # догоняем выросший файл кусками, не файлом целиком
 
 Selection = namedtuple("Selection", "key row max_age_s own")  # результат Sensors.select()
 
@@ -238,48 +245,51 @@ def rth13_decode(rec):
 class Tailer:
     """Помнит позицию (inode, offset) по каждому файлу каталога, отдаёт новые
     строки. Ротацию OpenWebRX+ (новый ISM-*.txt каждые maxBytes) переживает:
-    просто подхватывает следующий файл."""
+    просто подхватывает следующий файл. При первом взгляде файл читается с
+    последних TAIL_BYTES, и строки отдаются по одному файлу за опрос (генератор):
+    память ограничена, сколько бы истории ни накопилось в каталоге."""
 
     def __init__(self, directory):
         self.directory = directory
         self.positions = {}
 
     def poll(self):
-        lines = []
         for path in sorted(glob.glob(os.path.join(self.directory, "ISM-*.txt"))):
             try:
                 st = os.stat(path)
             except OSError:
                 continue
             inode, offset = self.positions.get(path, (None, 0))
-            if inode != st.st_ino:  # новый файл (или переезд) - с начала
-                inode, offset = st.st_ino, 0
-            if offset > st.st_size:  # усечение - тоже с начала
-                offset = 0
+            partial = False
+            if inode != st.st_ino or offset > st.st_size:  # первый взгляд или усечение
+                inode, offset = st.st_ino, max(0, st.st_size - TAIL_BYTES)
+                partial = offset > 0  # строка под отступом почти наверняка начата раньше
             if offset == st.st_size:
                 self.positions[path] = (inode, offset)
                 continue
             try:
                 with open(path, "rb") as f:
                     f.seek(offset)
-                    chunk = f.read()
+                    chunk = f.read(min(st.st_size, offset + MAX_READ_BYTES) - offset)
             except OSError:
                 continue
-            self.positions[path] = (inode, st.st_size)
-            for raw in chunk.split(b"\n")[:-1]:  # хвост без \n - незавершённая строка
-                try:
-                    lines.append(raw.decode("utf-8"))
-                except UnicodeDecodeError:
+            if partial:
+                nl = chunk.find(b"\n")
+                if nl == -1:  # в хвосте нет ни одной целой строки
+                    self.positions[path] = (inode, offset + len(chunk))
                     continue
-            # незавершённую строку дочитаем следующим poll-ом: offset уже на
-            # конце файла, но последняя строка без \n будет перечитана целиком
-            # после завершения - только если скорректировать позицию
+                offset, chunk = offset + nl + 1, chunk[nl + 1:]
             last_nl = chunk.rfind(b"\n")
-            if last_nl == -1:
-                self.positions[path] = (inode, offset)
-            else:
-                self.positions[path] = (inode, offset + last_nl + 1)
-        return lines
+            if last_nl != -1:
+                for raw in chunk[:last_nl].split(b"\n"):
+                    try:
+                        yield raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        continue
+                offset += last_nl + 1
+            # хвост без \n - незавершённая строка: позиция осталась на её начале,
+            # целиком её дочитает следующий poll
+            self.positions[path] = (inode, offset)
 
 
 class Sensors:
@@ -292,6 +302,8 @@ class Sensors:
 
     def add(self, rec):
         t = float(rec.get("time") or rec.get("timestamp", 0) / 1000.0 or time.time())
+        if t < time.time() - max(self.window_s, OWN_MAX_AGE_S):
+            return  # старше любого горизонта: история в хвосте файла при старте
         key = sensor_key(rec)
         row = (t,) + sensor_reading(rec)
         self.readings.setdefault(key, []).append(row)

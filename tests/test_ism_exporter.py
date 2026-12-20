@@ -253,12 +253,13 @@ class IsmExporterTestCase(unittest.TestCase):
             self.proc.terminate()
             self.proc.wait(timeout=10)
 
-    def start_exporter(self):
+    def start_exporter(self, extra_env=None):
         env = dict(
             os.environ,
             ISM_DECODE_DIR=self.decode_dir,
             ISM_PROM_FILE=self.prom,
             ISM_INTERVAL_S="0.2",
+            **(extra_env or {}),
         )
         self.proc = subprocess.Popen(
             [sys.executable, str(SCRIPT)],
@@ -327,6 +328,36 @@ class IsmExporterTestCase(unittest.TestCase):
         text = Path(self.prom).read_text()
         # Window counts survived the rotation: all three decodes are in.
         self.assertIn("rtl433_decodes_total{model=\"Nexus-TH\",id=\"17\"} 3", text)
+
+    def test_cold_start_reads_only_the_tail_of_old_files(self):
+        # OpenWebRX+ never removes its rotated logs: 93 MB on taranai by 2026-12-20.
+        # The first poll used to read every file from byte 0 and hold all the lines,
+        # and the exporter was OOM-killed (mem_limit 64m) two seconds into every
+        # restart. A file seen for the first time is read from its last
+        # ISM_TAIL_BYTES; a file shorter than that is read whole.
+        now = int(time.time())
+        big = "ISM-261127-124257-433920.txt"
+        self.feed(big, [{"time": now, "model": "Nexus-TH", "id": 1, "temperature_C": 1.5}])
+        self.feed(big, [{"time": now, "model": "Nexus-TH", "id": 2, "temperature_C": 2.5}] * 80)
+        self.feed(big, [{"time": now, "model": "Nexus-TH", "id": 3, "temperature_C": 3.5}])
+        self.feed("ISM-261127-133000-433920.txt", [{"time": now, "model": "Nexus-TH", "id": 4, "temperature_C": 4.5}])
+        # What the tail holds: the last 1024 bytes from the first whole line in them.
+        data = Path(self.decode_dir, big).read_bytes()
+        tail = data[len(data) - 1024 :]
+        in_tail = sum(1 for row in tail[tail.index(b"\n") :].splitlines() if b"'id': 2" in row)
+        self.assertGreater(len(data), 5000)
+        self.assertTrue(1 < in_tail < 80, in_tail)
+        self.start_exporter(extra_env={"ISM_TAIL_BYTES": "1024"})
+        time.sleep(1.0)
+        text = Path(self.prom).read_text()
+        values = self.read_prom()
+        # Before the tail: not counted. In the tail and in the small file: counted.
+        self.assertNotIn('id="1"', text)
+        self.assertIn(f'rtl433_decodes_total{{model="Nexus-TH",id="2"}} {in_tail}', text)
+        self.assertIn('rtl433_decodes_total{model="Nexus-TH",id="3"} 1', text)
+        self.assertIn('rtl433_decodes_total{model="Nexus-TH",id="4"} 1', text)
+        # id=2 is still the most decoded sensor of the window, so it is selected.
+        self.assertAlmostEqual(2.5, values["meteo_temperature_celsius"])
 
     def test_sensor_without_temperature_is_not_selected(self):
         # Keyfob-ish decode without temperature_C must not become the source.
@@ -511,3 +542,45 @@ class IsmExporterTestCase(unittest.TestCase):
         for flags in (0xFF, 0x80, 0x04, 0x02):  # 11-bit value, sign bit, sign extension, bit 1
             with self.subTest(flags=flags):
                 self.assertIsNone(frame(0xD8, flags))
+
+    def test_tailer_starts_from_the_tail_and_reads_in_bounded_pieces(self):
+        # Tailer as it is: the first look at a file yields the whole lines of its
+        # last TAIL_BYTES and nothing before them; a file that grew by more than
+        # MAX_READ_BYTES since the last poll is caught up in pieces; a line that
+        # does not have its newline yet waits for it instead of arriving cut.
+        spec = importlib.util.spec_from_file_location("ism_exporter", SCRIPT)
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+        exporter.TAIL_BYTES = 1000
+        exporter.MAX_READ_BYTES = 1600
+        rows = ["{'time': %d, 'model': 'Nexus-TH', 'id': 17, 'n': %d}" % (1700000000 + i, i) for i in range(200)]
+        path = Path(self.decode_dir) / "ISM-261118-183000-433920.txt"
+        path.write_text("\n".join(rows[:150]) + "\n")
+        data = path.read_bytes()
+        cut = data[len(data) - 1000 :]
+        # The tail starts inside row `first - 1`: the cut is not on a newline, and the
+        # first whole line after it is row `first`.
+        self.assertNotEqual(b"\n", data[len(data) - 1001 : len(data) - 1000])
+        whole = cut[cut.index(b"\n") + 1 :]
+        first = int(whole[: whole.index(b"\n")].split(b"'n': ")[1].rstrip(b"}"))
+
+        tailer = exporter.Tailer(self.decode_dir)
+        self.assertEqual(rows[first:150], list(tailer.poll()))
+        self.assertEqual([], list(tailer.poll()))
+        with open(path, "a") as f:
+            f.write("\n".join(rows[150:]) + "\n")
+        caught_up = []
+        while True:
+            out = list(tailer.poll())
+            if not out:
+                break
+            self.assertLessEqual(sum(len(row) + 1 for row in out), 1600)
+            caught_up += out
+        self.assertEqual(rows[150:], caught_up)
+        last = "{'time': 1700000200, 'model': 'Nexus-TH', 'id': 17, 'n': 200}"
+        with open(path, "a") as f:  # IsmParser is mid-write
+            f.write(last)
+        self.assertEqual([], list(tailer.poll()))
+        with open(path, "a") as f:
+            f.write("\n")
+        self.assertEqual([last], list(tailer.poll()))
